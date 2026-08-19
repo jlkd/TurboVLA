@@ -11,6 +11,7 @@ venv/
 build/
 dist/
 /data/
+/pretrained/
 playground/
 outputs/
 checkpoints/

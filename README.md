@@ -93,6 +93,11 @@ pip install -e ".[libero]"
 
 Install [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) separately in the same environment.
 
+The LIBERO extra pins `mujoco==3.3.2`. As documented in
+[LIBERO issue #88](https://github.com/Lifelong-Robot-Learning/LIBERO/issues/88),
+newer MuJoCo releases can change the rendered observations enough to shift
+policy success rates substantially.
+
 ### RoboTwin Environment
 
 ```bash

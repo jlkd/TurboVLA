@@ -26,6 +26,7 @@ libero = [
   "gym",
   "h5py>=3.10",
   "imageio[ffmpeg]>=2.34",
+  "mujoco==3.3.2",
   "robosuite==1.4.1",
   "tensorflow>=2.20",
   "tensorflow-datasets>=4.9",

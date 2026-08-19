@@ -63,12 +63,45 @@ class ActionHeadConfig:
 
 
 @dataclass
+class ActionResidualConfig:
+    enabled: bool = False
+    hidden_dim: int = 128
+    condition_projection_dim: int = 64
+    state_projection_dim: int = 32
+    task_embedding_dim: int = 16
+    timestep_embedding_dim: int = 16
+    max_residual: float = 0.25
+    gripper_max_residual: float = 2.0
+    scale: float = 1.0
+    target_instructions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TargetActionHeadConfig:
+    enabled: bool = False
+    materialized_alpha: float = 1.0
+    target_instructions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SubgoalConfig:
+    enabled: bool = False
+    adapter_hidden_dim: int = 256
+    completion_hidden_dim: int = 256
+    completion_arch: str = "mean_mlp"
+    completion_nheads: int = 8
+
+
+@dataclass
 class TurboVLAConfig:
     name: str = "TurboVLA"
     text: TextEncoderConfig = field(default_factory=TextEncoderConfig)
     vision: VisionEncoderConfig = field(default_factory=VisionEncoderConfig)
     interaction: InteractionConfig = field(default_factory=InteractionConfig)
     action: ActionHeadConfig = field(default_factory=ActionHeadConfig)
+    action_residual: ActionResidualConfig = field(default_factory=ActionResidualConfig)
+    target_action_head: TargetActionHeadConfig = field(default_factory=TargetActionHeadConfig)
+    subgoal: SubgoalConfig = field(default_factory=SubgoalConfig)
 
     def __post_init__(self) -> None:
         if self.name != "TurboVLA":
@@ -101,6 +134,55 @@ class TurboVLAConfig:
             raise ValueError("interaction.compute_precision must be fp32 or bf16_autocast")
         if self.action.action_dim < 1 or self.action.state_dim < 1 or self.action.horizon < 1:
             raise ValueError("action dimensions and horizon must be positive")
+        residual_dims = (
+            self.action_residual.hidden_dim,
+            self.action_residual.condition_projection_dim,
+            self.action_residual.state_projection_dim,
+            self.action_residual.task_embedding_dim,
+            self.action_residual.timestep_embedding_dim,
+        )
+        if any(value < 1 for value in residual_dims):
+            raise ValueError("action residual dimensions must be positive")
+        if not 0.0 < self.action_residual.max_residual <= 2.0:
+            raise ValueError("action_residual.max_residual must be in (0, 2]")
+        if not 0.0 < self.action_residual.gripper_max_residual <= 2.0:
+            raise ValueError("action_residual.gripper_max_residual must be in (0, 2]")
+        if not 0.0 <= self.action_residual.scale <= 1.0:
+            raise ValueError("action_residual.scale must be in [0, 1]")
+        residual_instructions = self.action_residual.target_instructions
+        if len(set(residual_instructions)) != len(residual_instructions):
+            raise ValueError("action_residual.target_instructions cannot contain duplicates")
+        if any(not str(instruction).strip() for instruction in residual_instructions):
+            raise ValueError("action_residual.target_instructions cannot contain empty strings")
+        if self.action_residual.enabled and not residual_instructions:
+            raise ValueError("enabled action residual requires at least one target instruction")
+        target_head_instructions = self.target_action_head.target_instructions
+        if not 0.0 <= self.target_action_head.materialized_alpha <= 1.0:
+            raise ValueError("target_action_head.materialized_alpha must be in [0, 1]")
+        if len(set(target_head_instructions)) != len(target_head_instructions):
+            raise ValueError("target_action_head.target_instructions cannot contain duplicates")
+        if any(not str(instruction).strip() for instruction in target_head_instructions):
+            raise ValueError("target_action_head.target_instructions cannot contain empty strings")
+        if self.target_action_head.enabled and not target_head_instructions:
+            raise ValueError("enabled target action head requires at least one target instruction")
+        if self.target_action_head.enabled and self.action_residual.enabled:
+            raise ValueError("target action head and action residual cannot both be enabled")
+        if self.subgoal.adapter_hidden_dim < 1:
+            raise ValueError("subgoal.adapter_hidden_dim must be positive")
+        if self.subgoal.completion_hidden_dim < 1:
+            raise ValueError("subgoal.completion_hidden_dim must be positive")
+        if self.subgoal.completion_arch not in {"mean_mlp", "attention"}:
+            raise ValueError("subgoal.completion_arch must be mean_mlp or attention")
+        if self.subgoal.completion_nheads < 1:
+            raise ValueError("subgoal.completion_nheads must be positive")
+        if (
+            self.subgoal.completion_arch == "attention"
+            and self.interaction.hidden_dim % self.subgoal.completion_nheads != 0
+        ):
+            raise ValueError(
+                "interaction.hidden_dim must be divisible by subgoal.completion_nheads "
+                "for the attention completion head"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -114,4 +196,9 @@ class TurboVLAConfig:
             vision=VisionEncoderConfig(**dict(data.get("vision", {}))),
             interaction=InteractionConfig(**dict(data.get("interaction", {}))),
             action=ActionHeadConfig(**dict(data.get("action", {}))),
+            action_residual=ActionResidualConfig(**dict(data.get("action_residual", {}))),
+            target_action_head=TargetActionHeadConfig(
+                **dict(data.get("target_action_head", {}))
+            ),
+            subgoal=SubgoalConfig(**dict(data.get("subgoal", {}))),
         )

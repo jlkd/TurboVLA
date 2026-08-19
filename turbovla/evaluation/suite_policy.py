@@ -110,8 +110,18 @@ class TurboVLAPolicy(base.TurboVLAPolicy):
         instruction: str,
         state_or_obs,
         execute_steps: int | None = None,
+        active_subgoal: str | None = None,
+        *,
+        apply_subgoal_conditioning: bool = True,
     ) -> np.ndarray:
-        pred_norm = self.predict_normalized_action_chunk(primary_image, wrist_image, instruction, state_or_obs)
+        pred_norm = self.predict_normalized_action_chunk(
+            primary_image,
+            wrist_image,
+            instruction,
+            state_or_obs,
+            active_subgoal=active_subgoal,
+            apply_subgoal_conditioning=apply_subgoal_conditioning,
+        )
         env_actions = np.stack([self._normalized_row_to_env_action(row) for row in pred_norm], axis=0)
         if execute_steps is not None:
             env_actions = env_actions[: int(execute_steps)]

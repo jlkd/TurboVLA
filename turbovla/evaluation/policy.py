@@ -429,6 +429,24 @@ class TurboVLAPolicy:
         self._verify_model_precision()
         self.dinov3_processor = build_dinov3_manual_processor(self.dinov3_path)
 
+    @property
+    def supports_subgoal_conditioning(self) -> bool:
+        return getattr(self.model, "subgoal_film", None) is not None
+
+    @property
+    def supports_completion_prediction(self) -> bool:
+        return getattr(self.model, "completion_head", None) is not None
+
+    def require_subgoal_support(self, *, require_completion: bool = False) -> None:
+        if not self.supports_subgoal_conditioning:
+            raise RuntimeError(
+                "active-subgoal evaluation requires a checkpoint whose model_config.subgoal.enabled is true"
+            )
+        if require_completion and not self.supports_completion_prediction:
+            raise RuntimeError(
+                "learned phase evaluation requires a checkpoint with an enabled completion head"
+            )
+
     def _set_eval_precision(self) -> None:
         if self.precision == "bf16":
             self.model.to(dtype=torch.bfloat16)
@@ -495,12 +513,32 @@ class TurboVLAPolicy:
         }
         return samples, states.to(dtype=self.model_dtype)
 
+    @staticmethod
+    def _validate_active_subgoal(active_subgoal: str) -> str:
+        phrase = str(active_subgoal).strip()
+        if not phrase:
+            raise ValueError("active_subgoal must be a non-empty string")
+        return phrase
+
+    @staticmethod
+    def _completion_probability(logits: torch.Tensor) -> float:
+        flat_logits = logits.detach().float().reshape(-1)
+        if flat_logits.numel() != 1:
+            raise ValueError(f"expected one completion logit, got shape {tuple(logits.shape)}")
+        probability = float(torch.sigmoid(flat_logits[0]).cpu().item())
+        if not math.isfinite(probability):
+            raise RuntimeError(f"completion head returned a non-finite probability: {probability}")
+        return probability
+
     def predict_normalized_action_chunk(
         self,
         primary_image: np.ndarray,
         wrist_image: np.ndarray,
         instruction: str,
         state_or_obs: np.ndarray | dict[str, Any],
+        active_subgoal: str | None = None,
+        *,
+        apply_subgoal_conditioning: bool = True,
     ) -> np.ndarray:
         if isinstance(state_or_obs, dict):
             state = state_from_libero_obs(state_or_obs)
@@ -510,12 +548,85 @@ class TurboVLAPolicy:
         samples, states = self._build_batch([primary_image], [wrist_image], [state])
         samples, states = self._prepare_model_inputs(samples, states)
         with torch.inference_mode():
-            pred = self.model([instruction], samples, states)
+            if active_subgoal is None:
+                pred = self.model([instruction], samples, states)
+            else:
+                self.require_subgoal_support()
+                phrase = self._validate_active_subgoal(active_subgoal)
+                pred = self.model(
+                    [instruction],
+                    samples,
+                    states,
+                    [phrase],
+                    apply_subgoal_conditioning=apply_subgoal_conditioning,
+                )
         if pred.dtype != self.model_dtype:
             raise RuntimeError(
                 f"precision={self.precision} expected forward output dtype {self.model_dtype}, got {pred.dtype}"
             )
         return sanitize_pred_chunk(pred.detach().float().cpu().numpy()[0])
+
+    def predict_normalized_action_chunk_with_completion(
+        self,
+        primary_image: np.ndarray,
+        wrist_image: np.ndarray,
+        instruction: str,
+        state_or_obs: np.ndarray | dict[str, Any],
+        active_subgoal: str,
+        *,
+        apply_subgoal_conditioning: bool = True,
+    ) -> tuple[np.ndarray, float]:
+        """Predict one action chunk and completion probability from shared features."""
+
+        self.require_subgoal_support(require_completion=True)
+        phrase = self._validate_active_subgoal(active_subgoal)
+        if isinstance(state_or_obs, dict):
+            state = state_from_libero_obs(state_or_obs)
+        else:
+            state = np.asarray(state_or_obs, dtype=np.float32)
+
+        samples, states = self._build_batch([primary_image], [wrist_image], [state])
+        samples, states = self._prepare_model_inputs(samples, states)
+        with torch.inference_mode():
+            pred, completion_logits = self.model.forward_with_completion(
+                [instruction],
+                samples,
+                states,
+                [phrase],
+                apply_subgoal_conditioning=apply_subgoal_conditioning,
+            )
+        if pred.dtype != self.model_dtype:
+            raise RuntimeError(
+                f"precision={self.precision} expected forward output dtype {self.model_dtype}, got {pred.dtype}"
+            )
+        pred_chunk = sanitize_pred_chunk(pred.detach().float().cpu().numpy()[0])
+        return pred_chunk, self._completion_probability(completion_logits)
+
+    def predict_completion_probability(
+        self,
+        primary_image: np.ndarray,
+        wrist_image: np.ndarray,
+        instruction: str,
+        state_or_obs: np.ndarray | dict[str, Any],
+        active_subgoal: str,
+    ) -> float:
+        """Predict completion without decoding an action chunk."""
+
+        self.require_subgoal_support(require_completion=True)
+        phrase = self._validate_active_subgoal(active_subgoal)
+        if isinstance(state_or_obs, dict):
+            state = state_from_libero_obs(state_or_obs)
+        else:
+            state = np.asarray(state_or_obs, dtype=np.float32)
+        samples, states = self._build_batch([primary_image], [wrist_image], [state])
+        samples, _ = self._prepare_model_inputs(samples, states)
+        with torch.inference_mode():
+            condition = self.model.encode_condition([instruction], samples)
+            completion_logits = self.model.predict_completion_from_condition(condition, [phrase])
+        return self._completion_probability(completion_logits)
+
+    def _normalized_row_to_env_action(self, row: np.ndarray) -> np.ndarray:
+        return normalized_action_to_env_action(row)
 
     def predict_env_action_chunk(
         self,
@@ -524,11 +635,21 @@ class TurboVLAPolicy:
         instruction: str,
         state_or_obs: np.ndarray | dict[str, Any],
         execute_steps: int | None = None,
+        active_subgoal: str | None = None,
+        *,
+        apply_subgoal_conditioning: bool = True,
     ) -> np.ndarray:
-        pred_norm = self.predict_normalized_action_chunk(primary_image, wrist_image, instruction, state_or_obs)
+        pred_norm = self.predict_normalized_action_chunk(
+            primary_image,
+            wrist_image,
+            instruction,
+            state_or_obs,
+            active_subgoal=active_subgoal,
+            apply_subgoal_conditioning=apply_subgoal_conditioning,
+        )
         env_actions = np.stack(
             [
-                normalized_action_to_env_action(row)
+                self._normalized_row_to_env_action(row)
                 for row in pred_norm
             ],
             axis=0,
@@ -537,15 +658,53 @@ class TurboVLAPolicy:
             env_actions = env_actions[: int(execute_steps)]
         return env_actions.astype(np.float32)
 
+    def predict_env_action_chunk_with_completion(
+        self,
+        primary_image: np.ndarray,
+        wrist_image: np.ndarray,
+        instruction: str,
+        state_or_obs: np.ndarray | dict[str, Any],
+        *,
+        active_subgoal: str,
+        execute_steps: int | None = None,
+        apply_subgoal_conditioning: bool = True,
+    ) -> tuple[np.ndarray, float]:
+        pred_norm, completion_probability = self.predict_normalized_action_chunk_with_completion(
+            primary_image,
+            wrist_image,
+            instruction,
+            state_or_obs,
+            active_subgoal,
+            apply_subgoal_conditioning=apply_subgoal_conditioning,
+        )
+        env_actions = np.stack(
+            [self._normalized_row_to_env_action(row) for row in pred_norm],
+            axis=0,
+        )
+        if execute_steps is not None:
+            env_actions = env_actions[: int(execute_steps)]
+        return env_actions.astype(np.float32), completion_probability
+
     def predict_env_action_chunk_from_obs(
         self,
         obs: dict[str, Any],
         instruction: str,
         execute_steps: int | None = None,
+        active_subgoal: str | None = None,
+        *,
+        apply_subgoal_conditioning: bool = True,
     ) -> np.ndarray:
         primary = rotate_libero_image(obs["agentview_image"])
         wrist = rotate_libero_image(obs["robot0_eye_in_hand_image"])
-        return self.predict_env_action_chunk(primary, wrist, instruction, obs, execute_steps=execute_steps)
+        return self.predict_env_action_chunk(
+            primary,
+            wrist,
+            instruction,
+            obs,
+            execute_steps=execute_steps,
+            active_subgoal=active_subgoal,
+            apply_subgoal_conditioning=apply_subgoal_conditioning,
+        )
 
 
 def batched(iterable: Sequence[Any], size: int) -> Iterable[Sequence[Any]]:
