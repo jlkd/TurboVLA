@@ -1,276 +1,98 @@
-# TurboVLA: Real-Time Vision-Language-Action Model at 32 Hz on an RTX 4090 with &lt;1 GB VRAM
+# TurboVLA · LIBERO-Long 复现与评测（含 routed action head 实验）
 
-<div align="center">
-  <a href="https://arxiv.org/abs/2607.27205"><img src="https://img.shields.io/badge/Paper-arXiv-b31b1b?logo=arxiv&logoColor=white" alt="Paper"></a>
-  <a href="https://h-embodvis.github.io/TurboVLA/"><img src="https://img.shields.io/badge/Homepage-TurboVLA-d97706?logo=googlehome&logoColor=white" alt="Homepage"></a>
-  <a href="https://github.com/H-EmbodVis/TurboVLA"><img src="https://img.shields.io/badge/Code-GitHub-181717?logo=github" alt="Code"></a>
-  <a href="https://huggingface.co/H-EmbodVis/TurboVLA"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-FFD21E" alt="Hugging Face Model"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-2563eb" alt="License"></a>
+> **方法不是我提出的。** 本仓库是官方 TurboVLA 实现的工作副本：模型、训练配方与代码均来自原作者。
+> 我在其之上做的是**评测协议复现**与**一组动作头（action head）替换实验**。
+>
+> 官方仓库 <https://github.com/H-EmbodVis/TurboVLA> ｜ 论文 arXiv:2607.27205 ｜ 许可证 Apache-2.0
+> 上游 README 原文保留在 [`README_upstream.md`](README_upstream.md)，模型权重不随仓库分发。
 
-  <h4><em>Hengyi Xie<sup>1*</sup>, Chenfei Yao<sup>1*</sup>, Xianjin Wu<sup>1</sup>, Xuanyang Xi<sup>2</sup>, Yiping Tang<sup>2</sup>, Di Xu<sup>2</sup>, Yingying Zhu<sup>1</sup>, <a href="https://dk-liang.github.io/">Dingkang Liang</a><sup>1&dagger;</sup>, <a href="https://scholar.google.com/citations?user=UeltiQ4AAAAJ&hl=en">Xiang Bai</a><sup>1</sup>, Han Ding<sup>1</sup></em></h4>
+## 一句话
 
-  <sup>1</sup> Huazhong University of Science and Technology, China<br>
-  <sup>2</sup> Huawei Technologies Co. Ltd, China<br>
-  <sup>*</sup> Equal contribution, listed alphabetically by surname. <sup>&dagger;</sup> Project Lead.
-</div>
+在 LIBERO-Long 上复现已发布 checkpoint 的闭环评测（469/500），并尝试一个双动作头路由实验，
+得到 477/500（95.4%，+8/500）——但**这个增益没有通过我预注册的严格门限**，因此按“未证实的改进”记录。
 
-This repository contains the official implementation of **TurboVLA** for the paper **TurboVLA: Real-Time Vision-Language-Action Model at 32 Hz on an RTX 4090 with &lt;1 GB VRAM**.
+## 我做了什么 / 没做什么
 
-<div align="center">
-  <img src="assets/figures/real-world-tasks.gif" alt="TurboVLA real-world tasks with synchronous inference" width="100%">
-  <br>
-  <sub><b>Real-world tasks with synchronous policy inference.</b></sub>
-</div>
+| 项 | 内容 |
+|---|---|
+| 评测范围 | LIBERO-Long，单 checkpoint 闭环，全部 10 个任务 |
+| 固定条件 | 开环步数 12、action chunk 12、seed 7、BF16、原始任务指令、`phase_source=none` |
+| 基线 | 已发布动作头 **469/500** |
+| 我的实验 | 双动作头路由（routed，alpha=1）**477/500（95.4%）** |
+| 协议 | 预注册 strict gate；重复实验单独归档，不与首次运行混合统计 |
+| 没做 | 没有重训基座模型；没有真机实验；没有改数据与训练配方 |
 
+## 结果
 
----
+| 划分 | 处理的任务 | 成功 |
+|---|---|---:|
+| 目标（继续 BC 动作头） | 0、6 | 88/100 |
+| 保持（原发布动作头） | 1、2、3、4、5、7、8、9 | 389/400 |
+| **合计** | 全部 10 | **477/500（95.4%）** |
+| 已发布基线 | 全部 10 | 469/500 |
 
-## 📣 News
+**必须一起读的结论**：+8/500 未通过严格门限——目标任务出现 3 次回退（门限为 ≤2），
+且主运行中有 1 个范围外回合与已发布路由不一致。所以这是“目前观察到的最好结果”，
+不是“被证实的改进”。
 
-- `2026.07.31`: Released the TurboVLA model checkpoints on [Hugging Face](https://huggingface.co/H-EmbodVis/TurboVLA).
-- `2026.07.30`: Released the paper, training and evaluation code.
+## 路由机制（我加的部分）
 
-## 📅 TODO
-* [ ] Support Huawei Ascend NPUs
----
+两个动作头并存：
 
-## 📄 Abstract
+1. 原发布动作头处理所有普通任务；
+2. 第二个动作头从 task-0 / task-6 的继续行为克隆模型复制而来，**只精确匹配**两条规范指令字符串：
 
-Vision-language-action (VLA) models commonly adopt an LLM-centric V &rarr; L &rarr; A pathway, where visual observations are projected into the representation space of a large language model before being decoded into robot actions. Although effective, this design incurs substantial computation and memory overhead at every policy invocation.
+   - `put both the alphabet soup and the tomato sauce in the basket`
+   - `put the white mug on the plate and put the chocolate pudding to the right of the plate`
 
-In this work, we introduce **TurboVLA**, a new VLA paradigm that reformulates the conventional V &rarr; L &rarr; A pathway as a direct V + L &rarr; A mapping. Instead of using a large language model as the central interface between perception and action, TurboVLA independently encodes visual observations and language instructions, directly exchanges information between them through lightweight bidirectional vision-language interaction, and predicts continuous action chunks with a compact decoder. This simple design constructs task-conditioned representations directly from visual and linguistic features, significantly reducing the computational and memory costs of VLA inference. On LIBERO, TurboVLA achieves 97.7% average success with only 0.2B parameters, 31.2 ms inference latency, and 0.9 GB inference VRAM on a consumer-grade RTX 4090, matching or outperforming substantially larger VLA policies. These results establish TurboVLA as a simple and effective alternative to the prevailing LLM-centric VLA paradigm, offering a new perspective on how vision, language, and action can be connected for efficient robotic manipulation.
+路由就是 Python 字符串精确匹配——大小写、空格、改写都会落回原发布头。
+alpha=1 时，70 个目标头张量等于继续 BC 模型的对应张量，其余 672 个保持已发布值不变。
 
-<div align="center">
-  <a href="assets/figures/paradigm-and-performance.png">
-    <img src="assets/figures/paradigm-and-performance.png" alt="Comparison of LLM-centric VLA and TurboVLA with latency, success rate, and parameter results" width="100%">
-  </a>
-</div>
+## 三种“复现”要分清
 
----
+1. **校验归档产物**：哈希一致即可确认归档 checkpoint 与 477/500 分析是同一份；
+2. **重跑评测协议**：同模型同设置，但 CUDA / MuJoCo 执行不是逐位确定的
+   （主运行 task 3 episode 32 失败过一次，后续 5 次重复及基线 5 次重复均在 208 步内成功）；
+3. **重新训练**：本仓库不涉及。
 
-## 🔍 Overview
+## 运行
 
-<div align="center">
-  <a href="assets/figures/architecture-overview.png">
-    <img src="assets/figures/architecture-overview.png" alt="TurboVLA architecture and bidirectional vision-language interaction module" width="100%">
-  </a>
-</div>
-
-
----
-
-## 📈 Performance
-
-<div align="center">
-  <a href="assets/figures/performance.png">
-    <img src="assets/figures/performance.png" alt="TurboVLA performance on LIBERO" width="100%">
-  </a>
-</div>
-
----
-
-## ⚙️ Installation
-
-Clone the repository:
-
-```bash
-git clone https://github.com/H-EmbodVis/TurboVLA.git
-cd TurboVLA
-```
-
-LIBERO and RoboTwin use different simulator and data stacks. We recommend separate Python 3.10 environments.
-
-### LIBERO Environment
-
-```bash
-conda create -n turbovla-libero python=3.10 -y
-conda activate turbovla-libero
-
-# Install the CUDA-compatible PyTorch build for your system first.
-pip install torch==2.3.1 torchvision==0.18.1 --index-url https://download.pytorch.org/whl/cu121
-pip install -e ".[libero]"
-```
-
-Install [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) separately in the same environment.
-
-The LIBERO extra pins `mujoco==3.3.2`. As documented in
-[LIBERO issue #88](https://github.com/Lifelong-Robot-Learning/LIBERO/issues/88),
-newer MuJoCo releases can change the rendered observations enough to shift
-policy success rates substantially.
-
-### RoboTwin Environment
-
-```bash
-conda create -n turbovla-robotwin python=3.10 -y
-conda activate turbovla-robotwin
-
-# Install a CUDA-compatible PyTorch build before the project dependencies.
-pip install -e ".[robotwin]"
-pip install flash-attn==2.7.4.post1 --no-build-isolation
-```
-
-Install the [RoboTwin 2.0](https://github.com/robotwin-Platform/RoboTwin) simulator in a separate evaluation environment when required by your setup.
-
----
-
-## 📦 Dataset and Model Preparation
-
-Model weights and benchmark datasets are external assets and are not committed to this repository.
-
-### Pretrained Checkpoints
-
-Download the complete TurboVLA release, including model weights and normalization metadata, from [Hugging Face](https://huggingface.co/H-EmbodVis/TurboVLA):
-
-```bash
-pip install -U huggingface_hub
-hf download H-EmbodVis/TurboVLA \
-  --local-dir pretrained/TurboVLA
-```
-
-### Required Models
-
-| Asset | Source | Used by |
-| --- | --- | --- |
-| DINOv3 ViT-B | [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3) | LIBERO |
-| DINOv3 ViT-L | [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3) | RoboTwin |
-| BERT base uncased | [google-research/bert](https://github.com/google-research/bert) | Both |
-| GroundingDINO Swin-T OGC | [IDEA-Research/GroundingDINO](https://github.com/IDEA-Research/GroundingDINO) | Both |
-
-### LIBERO Data
-
-TurboVLA expects the four modified no-noops suites in TFDS/RLDS format:
-
-```text
-data/libero/
-|-- libero_10_no_noops/1.0.0/
-|-- libero_goal_no_noops/1.0.0/
-|-- libero_object_no_noops/1.0.0/
-`-- libero_spatial_no_noops/1.0.0/
-```
-
-The repository provides no-op removal and mixed-suite statistics utilities:
-
-```bash
-python scripts/libero/regenerate_libero_no_noops.py --help
-python scripts/libero/compute_mixed_stats.py --help
-```
-
-Released normalization statistics are stored in `experiments/libero/configs/libero_all4_stats.json`. BERT is part of the model and runs online during both training and evaluation; no text-feature cache is required. See [experiments/libero/README.md](experiments/libero/README.md) for details.
-
-### RoboTwin Data
-
-Download the clean LeRobot dataset and create the expected local link:
-
-```bash
-bash scripts/robotwin/prepare_data.sh /path/to/storage
-export ROBOTWIN_DATA_ROOT="$PWD/playground/Datasets/RoboTwin"
-```
-
-The default downloader uses [StarVLA/RoboTwin-Clean](https://huggingface.co/datasets/StarVLA/RoboTwin-Clean). The training registry expects all 50 datasets under `Clean/<task_name>`.
-
----
-
-## 🏋️ Training and Evaluation
-
-### LIBERO Training
-
-The paper recipe uses DINOv3 ViT-B, two camera views, 7-D actions, a 12-step action chunk, 80k optimizer steps, 10k warmup steps, and global batch size 256 on four GPUs.
-
-```bash
-torchrun --nproc_per_node=4 experiments/libero/train.py \
-  --dataset_dir data/libero/libero_10_no_noops/1.0.0 \
-  --dataset_dirs "data/libero/libero_10_no_noops/1.0.0,data/libero/libero_goal_no_noops/1.0.0,data/libero/libero_object_no_noops/1.0.0,data/libero/libero_spatial_no_noops/1.0.0" \
-  --stats_path experiments/libero/configs/libero_all4_stats.json \
-  --stats_key libero_all4_no_noops \
-  --dinov3_path facebook/dinov3-vitb16-pretrain-lvd1689m \
-  --bert_path google-bert/bert-base-uncased \
-  --allow_hf_download \
-  --pretrained_init_ckpt /path/to/groundingdino_swint_ogc.pth \
-  --checkpoint_dir outputs/libero
-```
-
-### LIBERO Evaluation
-
-One command evaluates one checkpoint on one suite.
+先按上游方式安装（见 `README_upstream.md` 或 `experiments/libero/README.md`），再：
 
 ```bash
 python experiments/libero/evaluate.py \
-  --ckpt_path pretrained/TurboVLA/checkpoints/libero/libero_object.pth \
-  --dinov3_path /path/to/dinov3-vitb \
-  --bert_path /path/to/bert-base-uncased \
-  --stats_path experiments/libero/configs/libero_all4_stats.json \
-  --stats_key libero_all4_no_noops \
-  --task_suite_name libero_object \
-  --num_trials_per_task 50 \
-  --chunk_size 12 \
-  --num_open_loop_steps 12 \
-  --seed 7 \
-  --precision bf16 \
-  --result_json_path outputs/evaluation/libero_object.json
+  --ckpt_path <routed_ckpt.pth> \
+  --task_suite_name libero_10 --task_ids 0,6 --episode_ids 0 \
+  --num_open_loop_steps 12 --chunk_size 12 --seed 7 --precision bf16
 ```
 
-Valid suite names are `libero_spatial`, `libero_object`, `libero_goal`, and `libero_10`.
+完整复现步骤与门限定义见 [`experiments/libero/REPRODUCE_ROUTED_477.md`](experiments/libero/REPRODUCE_ROUTED_477.md)。
 
-### RoboTwin Training
+## 目录里哪些是我的
 
-The paper recipe uses DINOv3 ViT-L, three camera views, 14-D absolute joint-position actions, a 50-step ACT head, global batch size 192, and 55k optimizer steps on four GPUs.
-
-```bash
-export ROBOTWIN_DATA_ROOT="$PWD/playground/Datasets/RoboTwin"
-export BERT_MODEL_PATH=/path/to/bert-base-uncased
-export TURBOVLA_INIT_CKPT=/path/to/groundingdino_swint_ogc.pth
-export DINOV3_MODEL_PATH=/path/to/dinov3-vitl
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-
-MAX_TRAIN_STEPS=55000 \
-RUN_ID=turbovla_robotwin_clean50_55k \
-bash scripts/robotwin/train.sh
+```
+experiments/libero/            评测、训练入口与复现文档（我的改动集中于此）
+experiments/libero/REPRODUCE_ROUTED_477.md   预注册门限与复现步骤
+LICENSE, assets/, third_party/, scripts/, turbovla/   上游代码，未改动
 ```
 
-### RoboTwin Evaluation
+## 已知限制
 
-The policy server and RoboTwin simulator can run in separate Python environments:
+- 只评测单个已发布 checkpoint，未做多 seed 置信区间；
+- 路由依赖精确字符串，换措辞即失效，不是通用方法；
+- 增益幅度（8/500）在评测噪声量级附近，不足以支撑“改进”结论；
+- 未做真机验证。
 
-```bash
-export ROBOTWIN_PATH=/path/to/RoboTwin
-export STARVLA_PYTHON=/path/to/policy-env/bin/python
-export ROBOTWIN_PYTHON=/path/to/robotwin-env/bin/python
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-
-ROBOTWIN_TEST_NUM=100 \
-bash scripts/robotwin/evaluate.sh \
-  pretrained/TurboVLA/checkpoints/robotwin/steps_55000_ema_model.safetensors
-```
-
-Append task names to the evaluation command to run a subset. Omitting them evaluates all 50 clean tasks.
-
----
-
-## 👍 Acknowledgement
-
-TurboVLA builds upon the following projects and resources:
-
-- [DINOv3](https://github.com/facebookresearch/dinov3) for visual representations.
-- [GroundingDINO](https://github.com/IDEA-Research/GroundingDINO) for bidirectional vision-language interaction components and initialization.
-- [VLA-Adapter](https://github.com/OpenHelix-Team/VLA-Adapter) for the LIBERO task and episode rollout protocol.
-- [StarVLA](https://github.com/StarVLA/StarVLA) for the RoboTwin-compatible training and evaluation runtime.
-- [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) and [RoboTwin 2.0](https://github.com/robotwin-Platform/RoboTwin) for simulation benchmarks.
-
----
-
-## 📖 Citation
-
-If TurboVLA is useful in your research, please consider citing the paper:
+## 引用与许可
 
 ```bibtex
 @article{xie2026turbovla,
-  title  = {TurboVLA: Real-Time Vision-Language-Action Model at
-            32 Hz on an RTX 4090 with <1 GB VRAM},
-  author = {Xie, Hengyi and Yao, Chenfei and Wu, Xianjin and
-            Xi, Xuanyang and Tang, Yiping and Xu, Di and
-            Zhu, Yingying and Liang, Dingkang and Bai, Xiang and
-            Ding, Han},
-  journal = {arXiv preprint arXiv:2607.27205},
+  title  = {TurboVLA: Real-Time Vision-Language-Action Model at 32 Hz on an RTX 4090 with <1 GB VRAM},
+  author = {Xie, Hengyi and Yao, Chenfei and Wu, Xianjin and Xi, Xuanyang and Tang, Yiping
+            and Xu, Di and Zhu, Yingying and Liang, Dingkang and Bai, Xiang and Ding, Han},
   year   = {2026}
 }
 ```
+
+代码遵循上游 Apache-2.0；本仓库中我新增的脚本与文档同许可。
+本仓库不代表原作者对上述实验的认可。
